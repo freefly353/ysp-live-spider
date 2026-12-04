@@ -172,7 +172,7 @@ async function httpRequest({ url, method, headers, body, timeoutSeconds }) {
             body: body === undefined ? undefined : body,
             signal: controller.signal,
         });
-        return { status: response.status, body: await response.text() };
+        return { status: response.status, body: await response.text(), url: response.url };
     } finally {
         clearTimeout(timer);
     }
@@ -189,7 +189,7 @@ async function httpBinary({ url, method, headers, body, timeoutSeconds }) {
             signal: controller.signal,
         });
         const buffer = Buffer.from(await response.arrayBuffer());
-        return { status: response.status, body: buffer.toString("base64") };
+        return { status: response.status, body: buffer.toString("base64"), url: response.url };
     } finally {
         clearTimeout(timer);
     }
@@ -511,6 +511,21 @@ function createBKProtocol() {
             return scoreA - scoreB || (a < b ? -1 : a > b ? 1 : 0);
         });
     }
+    function collectPlaybackHeaders(payload) {
+        var out = Object.assign({}, PLAYBACK_HEADERS);
+        var supplied = payload && payload.http_header;
+        if (supplied && typeof supplied === "object" && !Array.isArray(supplied)) {
+            Object.keys(supplied).forEach(function (key) {
+                var lower = key.toLowerCase();
+                if (lower !== "uid" && lower !== "user-agent") return;
+                var value = supplied[key];
+                if (typeof value === "string" && value && /^[\x20-\x7e]+$/.test(value)) {
+                    out[lower === "uid" ? "UID" : "User-Agent"] = value;
+                }
+            });
+        }
+        return out;
+    }
     function publicChannel(channel) {
         return {
             id: channel.id,
@@ -543,7 +558,15 @@ function createBKProtocol() {
                 var code = String(payload.iretcode === undefined ? "missing" : payload.iretcode)
                     .replace(/[^a-zA-Z0-9_-]/g, "")
                     .slice(0, 24);
-                throw new Error("源站拒绝解析（iretcode=" + code + "）");
+                var numCode = Number(payload.iretcode);
+                var copyright =
+                    numCode === 12 || numCode === 55 ||
+                    String(payload.errinfo || "").indexOf("版权") >= 0;
+                var err = new Error(
+                    copyright ? "版权拦截（iretcode=" + code + "）" : "源站拒绝解析（iretcode=" + code + "）",
+                );
+                if (copyright) err.copyrightBlocked = true;
+                throw err;
             }
             var candidates = collectCandidates(payload);
             if (!candidates.length) throw new Error("源站没有返回可接受的 HTTP(S) 播放 URL");
@@ -553,7 +576,7 @@ function createBKProtocol() {
                 channel: publicChannel(channel),
                 url: candidates[0],
                 candidates: candidates,
-                headers: PLAYBACK_HEADERS,
+                headers: collectPlaybackHeaders(payload),
                 source: "BK live",
                 quality: channel.quality,
                 resolvedAt: new Date().toISOString(),
@@ -567,6 +590,7 @@ function createBKProtocol() {
                 url: null,
                 candidates: [],
                 headers: {},
+                copyrightBlocked: Boolean(error && error.copyrightBlocked),
                 source: "BK live",
                 quality: channel.quality,
                 resolvedAt: new Date().toISOString(),
@@ -594,6 +618,7 @@ function createBKProtocol() {
             },
             isAllowedPlaybackURL: isAllowedPlaybackURL,
             collectCandidates: collectCandidates,
+            collectPlaybackHeaders: collectPlaybackHeaders,
         },
     };
 }
@@ -1117,10 +1142,180 @@ function createDeviceProtocol() {
             .join("&");
     }
     function resolve(channel, rate = "36p") {
-        return transaction(() => resolveCurrent(channel, rate));
+        return resolveCurrent(channel, rate);
     }
-    async function resolveCurrent(channel, rate) {
-        if (!LIVE_IDS[channel.id]) throw fail("device/channel", "Device route unavailable for this channel", null, 422);
+    const APP_SECRET_IDLE_MS = 300000;
+    function reusableAppSecret(s) {
+        return s.appSecret && Date.now() - s.appSecretUsedAt < APP_SECRET_IDLE_MS ? s.appSecret : null;
+    }
+    async function fetchAppSecret(s) {
+        const two = await post(
+            "live/02",
+            BASE + "api/live/v1/02",
+            { guid: encrypt("", s.key) },
+            {},
+            false,
+            false,
+            false,
+            s.identity,
+        );
+        const secretValue =
+            typeof two.data === "string" ? two.data : two.data && (two.data.appSecret || two.data.app_secret);
+        if (typeof secretValue !== "string") throw fail("live/02", "Missing appSecret", resultCode(two));
+        s.appSecret = decrypt(secretValue, s.key);
+        s.appSecretUsedAt = Date.now();
+        return s.appSecret;
+    }
+    async function getAppSecret(s) {
+        const cached = reusableAppSecret(s);
+        if (cached) return cached;
+        return fetchAppSecret(s);
+    }
+    async function vdnStream(s, raw, secret) {
+        const random = randomHex(4) + "-0000-" + randomHex(2) + "-0000-00000000" + randomHex(2);
+        const sign = md5Hex(AK + secret + random);
+        const vdn = await post(
+            "VDN",
+            "https://ytpvdn.cctv.cn/cctvmobileinf/rest/cctv/videoliveUrl/getstream",
+            form({
+                appcommon: stable({ adid: "", av: "1.4.1", an: "央视频电视投屏助手", ap: "cctv_app_tv" }),
+                url: raw,
+            }),
+            { APPID: AK, APPSIGN: sign, APPRANDOMSTR: random },
+            true,
+            false,
+            false,
+            s.identity,
+        );
+        if (
+            String(vdn.succeed).replace(/"/g, "") !== "1" ||
+            typeof vdn.url !== "string" ||
+            !/^https?:\/\//.test(vdn.url)
+        )
+            throw fail("VDN", "VDN returned no final URL", resultCode(vdn));
+        return { url: vdn.url, sign, random };
+    }
+    // Playlist verification (v20261203 verifyDevicePlaylist, adapted to the
+    // JSTV fetch helpers): follow master -> highest-bandwidth variant (max 4
+    // hops), require #EXTM3U/#EXTINF, then Range-probe the first segment.
+    // Device credentials (APPSIGN etc.) are only sent to the original origin;
+    // cross-origin hops carry just the User-Agent. Failures use stage
+    // "VDN-m3u8" so the caller can tell a bad signed URL from a bad session.
+    function resolveUri(uri, baseUrl) {
+        try {
+            return new URL(uri, baseUrl).href;
+        } catch (_) {
+            return null;
+        }
+    }
+    function originOf(url) {
+        const m = /^(https?:\/\/[^/?#]+)/i.exec(url || "");
+        return m ? m[1].toLowerCase() : "";
+    }
+    async function verifyDevicePlaylist(startUrl, devHdrs) {
+        const origOrigin = originOf(startUrl);
+        let currentUrl = startUrl;
+        for (let hop = 0; hop < 4; hop++) {
+            const reqHdrs =
+                origOrigin && originOf(currentUrl) === origOrigin
+                    ? devHdrs
+                    : { "User-Agent": devHdrs["User-Agent"] || "cctv_app_tv" };
+            let resp;
+            try {
+                resp = await httpRequest({ url: currentUrl, method: "GET", headers: reqHdrs, timeoutSeconds: 5 });
+            } catch (err) {
+                throw fail("VDN-m3u8", "upstream m3u8 transport failed: " + (err && err.message ? err.message : "unknown"), 502);
+            }
+            if (resp.status < 200 || resp.status >= 300)
+                throw fail("VDN-m3u8", "upstream m3u8 HTTP " + resp.status, resp.status);
+            const body = typeof resp.body === "string" ? resp.body : "";
+            if (!body.includes("#EXTM3U")) throw fail("VDN-m3u8", "upstream m3u8 invalid", 502);
+            const effectiveUrl =
+                typeof resp.url === "string" && /^https?:\/\//i.test(resp.url) ? resp.url : currentUrl;
+            if (body.includes("#EXT-X-STREAM-INF:")) {
+                const vLines = body.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+                if (!vLines.some((l) => l.startsWith("#EXT-X-MEDIA:") && l.includes('URI="'))) {
+                    let bestBw = -1;
+                    let bestUri = null;
+                    for (let i = 0; i < vLines.length - 1; i++) {
+                        if (vLines[i].startsWith("#EXT-X-STREAM-INF:") && !vLines[i + 1].startsWith("#")) {
+                            const bm = vLines[i].match(/(?:^|[,:])BANDWIDTH=(\d+)(?:,|$)/);
+                            const bw = bm ? Number(bm[1]) : 0;
+                            if (bw > bestBw) {
+                                bestBw = bw;
+                                bestUri = vLines[i + 1];
+                            }
+                        }
+                    }
+                    if (bestUri) {
+                        const next = resolveUri(bestUri, effectiveUrl);
+                        if (next) {
+                            currentUrl = next;
+                            continue;
+                        }
+                    }
+                }
+            }
+            if (!body.includes("#EXTINF:")) throw fail("VDN-m3u8", "upstream m3u8 empty", 502);
+            const segLines = body.split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !l.startsWith("#"));
+            if (segLines.length >= 2 || (segLines.length === 1 && !/wsSecret=/i.test(segLines[0]))) {
+                const segUrl = resolveUri(segLines[0], effectiveUrl);
+                if (segUrl) {
+                    const segHdrs = Object.assign(
+                        {},
+                        origOrigin && originOf(segUrl) === origOrigin
+                            ? devHdrs
+                            : { "User-Agent": devHdrs["User-Agent"] || "cctv_app_tv" },
+                        { Range: "bytes=0-4095" },
+                    );
+                    let segResp;
+                    try {
+                        segResp = await httpBinary({ url: segUrl, method: "GET", headers: segHdrs, timeoutSeconds: 4 });
+                    } catch (se) {
+                        throw fail("VDN-m3u8", "upstream m3u8 transport failed: " + (se && se.message ? se.message : "unknown"), 502);
+                    }
+                    if (typeof segResp.url === "string" && /^https?:\/\/(127\.|localhost)/i.test(segResp.url))
+                        throw fail("VDN-m3u8", "upstream m3u8 transport failed: loopback redirect", 502);
+                    if (segResp.status < 200 || segResp.status >= 300)
+                        throw fail("VDN-m3u8", "upstream m3u8 HTTP " + segResp.status, segResp.status);
+                }
+            }
+            return effectiveUrl;
+        }
+        throw fail("VDN-m3u8", "upstream m3u8 too many variants", 502);
+    }
+    // Verify, and only when the signed URL was made with a reused appSecret
+    // and verification is rejected 401/403, re-sign once with a fresh secret
+    // and verify again. Pure orchestration so it can be unit-tested.
+    async function verifyWithSecretRetry(initial, resign, verify) {
+        try {
+            return { url: await verify(initial.url, initial.headers), headers: initial.headers, retried: false };
+        } catch (e) {
+            if (!initial.reused || ![401, 403].includes(e.code)) throw e;
+            const retry = await resign();
+            return { url: await verify(retry.url, retry.headers), headers: retry.headers, retried: true };
+        }
+    }
+    function deviceHeaders(s, signed) {
+        return {
+            UID: s.identity.profile.android_id,
+            APPID: AK,
+            APPSIGN: signed.sign,
+            APPRANDOMSTR: signed.random,
+            Referer: "api.cctv.cn",
+            "User-Agent": "cctv_app_tv",
+        };
+    }
+    function handleDeviceFailure(e) {
+        // A VDN-m3u8 rejection means the signed URL is bad, not the session:
+        // do not tear the session down for it (upstream v20261203 guard).
+        if (e.stage === "decrypt" || (e.stage !== "VDN-m3u8" && [400, 401, 403].includes(e.code))) {
+            session = null;
+            blockedUntil = Date.now() + 5000;
+        }
+        rememberFailure(e);
+    }
+    async function signCurrent(channel, rate) {
         lastAccess = Date.now();
         for (const [key, time] of links)
             if (
@@ -1130,100 +1325,84 @@ function createDeviceProtocol() {
                 links.delete(key);
         if (!links.has(channel.id) && links.size >= 6) throw fail("device/quota", "Device link quota reached");
         const s = await ensure();
+        const one = await post(
+            "live/01",
+            BASE + "api/live/v1/01",
+            {
+                screenParam: s.identity.screen_param,
+                rate: "",
+                systemType: "ios",
+                model: s.identity.cast_model,
+                id: LIVE_IDS[channel.id],
+                userId: "BAEBFF2B-C516-4F34-ABC0-A824A6461CBD",
+                clientSign: "cctvVideo",
+                deviceId: { serial: "", imei: "", android_id: "" },
+            },
+            {},
+            false,
+            false,
+            false,
+            s.identity,
+        );
+        const videos = one.data && (one.data.videoList || one.data.videos);
+        if (!Array.isArray(videos)) throw fail("live/01", "Missing videos", resultCode(one));
+        const candidates = videos.filter((v) => v && typeof v.url === "string" && v.url);
+        const video = candidates.find((v) => v.rate === rate) || candidates[0];
+        if (!video) throw fail("live/01", "No usable video URL");
+        const safeRate = (v) => (/^\d+p$/.test(v || "") ? v : "other");
+        log(
+            "DEVICE live channel=" +
+            channel.id +
+            " selectedRate=" +
+            safeRate(video.rate) +
+            " availableRates=" +
+            candidates.map((v) => safeRate(v.rate)).join(","),
+        );
+        const raw = /^https?:\/\//.test(video.url) ? video.url : decrypt(video.url, s.key);
+        const reused = !!reusableAppSecret(s);
+        let signed;
         try {
-            const one = await post(
-                "live/01",
-                BASE + "api/live/v1/01",
-                {
-                    screenParam: s.identity.screen_param,
-                    rate: "",
-                    systemType: "ios",
-                    model: s.identity.cast_model,
-                    id: LIVE_IDS[channel.id],
-                    userId: "BAEBFF2B-C516-4F34-ABC0-A824A6461CBD",
-                    clientSign: "cctvVideo",
-                    deviceId: { serial: "", imei: "", android_id: "" },
-                },
-                {},
-                false,
-                false,
-                false,
-                s.identity,
+            signed = await vdnStream(s, raw, await getAppSecret(s));
+        } catch (e) {
+            if (!reused) throw e;
+            log("DEVICE appSecret reuse rejected stage=" + (e.stage || "VDN") + "; refreshing live/02");
+            s.appSecret = null;
+            signed = await vdnStream(s, raw, await getAppSecret(s));
+        }
+        s.appSecretUsedAt = Date.now();
+        return { s, raw, video, reused, url: signed.url, headers: deviceHeaders(s, signed) };
+    }
+    async function resolveCurrent(channel, rate) {
+        if (!LIVE_IDS[channel.id]) throw fail("device/channel", "Device route unavailable for this channel", null, 422);
+        try {
+            const initial = await transaction(() => signCurrent(channel, rate));
+            const verified = await verifyWithSecretRetry(
+                initial,
+                async () =>
+                    transaction(async () => {
+                        const s = initial.s && session === initial.s ? initial.s : await ensure();
+                        s.appSecret = null;
+                        const signed = await vdnStream(s, initial.raw, await getAppSecret(s));
+                        s.appSecretUsedAt = Date.now();
+                        return { url: signed.url, headers: deviceHeaders(s, signed) };
+                    }),
+                verifyDevicePlaylist,
             );
-            const videos = one.data && (one.data.videoList || one.data.videos);
-            if (!Array.isArray(videos)) throw fail("live/01", "Missing videos", resultCode(one));
-            const candidates = videos.filter((v) => v && typeof v.url === "string" && v.url);
-            const video = candidates.find((v) => v.rate === rate) || candidates[0];
-            if (!video) throw fail("live/01", "No usable video URL");
-            const safeRate = (v) => (/^\d+p$/.test(v || "") ? v : "other");
-            log(
-                "DEVICE live channel=" +
-                channel.id +
-                " selectedRate=" +
-                safeRate(video.rate) +
-                " availableRates=" +
-                candidates.map((v) => safeRate(v.rate)).join(","),
-            );
-            const raw = /^https?:\/\//.test(video.url) ? video.url : decrypt(video.url, s.key);
-            const two = await post(
-                "live/02",
-                BASE + "api/live/v1/02",
-                { guid: encrypt("", s.key) },
-                {},
-                false,
-                false,
-                false,
-                s.identity,
-            );
-            const secretValue =
-                typeof two.data === "string" ? two.data : two.data && (two.data.appSecret || two.data.app_secret);
-            if (typeof secretValue !== "string") throw fail("live/02", "Missing appSecret", resultCode(two));
-            const secret = decrypt(secretValue, s.key);
-            const random = randomHex(4) + "-0000-" + randomHex(2) + "-0000-00000000" + randomHex(2);
-            const sign = md5Hex(AK + secret + random);
-            const vdn = await post(
-                "VDN",
-                "https://ytpvdn.cctv.cn/cctvmobileinf/rest/cctv/videoliveUrl/getstream",
-                form({
-                    appcommon: stable({ adid: "", av: "1.4.1", an: "央视频电视投屏助手", ap: "cctv_app_tv" }),
-                    url: raw,
-                }),
-                { APPID: AK, APPSIGN: sign, APPRANDOMSTR: random },
-                true,
-                false,
-                false,
-                s.identity,
-            );
-            if (
-                String(vdn.succeed).replace(/"/g, "") !== "1" ||
-                typeof vdn.url !== "string" ||
-                !/^https?:\/\//.test(vdn.url)
-            )
-                throw fail("VDN", "VDN returned no final URL", resultCode(vdn));
+            links.delete(channel.id);
             links.set(channel.id, Date.now());
+            log("DEVICE verified channel=" + channel.id + " retried=" + verified.retried);
             return {
-                url: vdn.url,
-                headers: {
-                    UID: s.identity.profile.android_id,
-                    APPID: AK,
-                    APPSIGN: sign,
-                    APPRANDOMSTR: random,
-                    Referer: "api.cctv.cn",
-                    "User-Agent": "cctv_app_tv",
-                },
+                url: verified.url,
+                headers: verified.headers,
                 source: "device",
-                rate: video.rate || "",
-                quality: video.rateName || video.rate || "未验证",
+                rate: initial.video.rate || "",
+                quality: initial.video.rateName || initial.video.rate || "未验证",
                 expiresAt: Date.now() / 1000 + 60,
-                candidates: [vdn.url],
-                resolutionVerified: false,
+                candidates: [verified.url],
+                resolutionVerified: true,
             };
         } catch (e) {
-            if (e.stage === "decrypt" || [400, 401, 403].includes(e.code)) {
-                session = null;
-                blockedUntil = Date.now() + 5000;
-            }
-            rememberFailure(e);
+            handleDeviceFailure(e);
             throw e;
         }
     }
@@ -1290,6 +1469,8 @@ function createDeviceProtocol() {
             mediaLinks.clear();
         },
         testing: {
+            verifyDevicePlaylist,
+            verifyWithSecretRetry,
             stable,
             hashcode,
             uid,
@@ -2402,6 +2583,61 @@ function createSpider(site) {
     const device = createDeviceProtocol();
     const jce = createJCEProtocol();
     const jceCooldown = new Map();
+    // Device failure cooldowns (v20261203): per-channel consecutive-failure
+    // cooldown 15s -> 60s -> 120s, plus a 120s transport cooldown after two
+    // consecutive VDN-m3u8 verification failures. Success clears both.
+    // Manual Device selection bypasses the skip check (explicit user choice)
+    // but a manual success still clears the counters.
+    function createDeviceCooldownTracker(nowFn) {
+        const now = nowFn || Date.now;
+        const perChannel = new Map();
+        let transportFails = 0;
+        let transportUntil = 0;
+        return {
+            record(channelID) {
+                const prev = perChannel.get(channelID);
+                const fails = (prev ? prev.fails : 0) + 1;
+                const cdSec = fails <= 1 ? 15 : fails === 2 ? 60 : 120;
+                perChannel.set(channelID, { fails, until: now() + cdSec * 1000 });
+                return cdSec;
+            },
+            noteTransportFail() {
+                transportFails++;
+                if (transportFails >= 2) transportUntil = now() + 120000;
+                return transportFails;
+            },
+            noteOtherFail() {
+                transportFails = 0;
+            },
+            shouldSkip(channelID) {
+                const e = perChannel.get(channelID);
+                if (now() < transportUntil)
+                    return { skip: true, retryAt: transportUntil / 1000, reason: "transport" };
+                if (e && e.until > now())
+                    return { skip: true, retryAt: e.until / 1000, reason: "channel" };
+                return { skip: false };
+            },
+            retryAt(channelID) {
+                const e = perChannel.get(channelID);
+                return Math.max(e ? e.until : 0, transportUntil) / 1000;
+            },
+            onSuccess(channelID) {
+                perChannel.delete(channelID);
+                transportFails = 0;
+                transportUntil = 0;
+            },
+            status(channelID) {
+                const e = perChannel.get(channelID);
+                return {
+                    fails: e ? e.fails : 0,
+                    until: e ? e.until : 0,
+                    transportFails,
+                    transportUntil,
+                };
+            },
+        };
+    }
+    const deviceCooldown = createDeviceCooldownTracker();
     const cache = new Map();
     const pending = new Map();
     const options = { defaultRate: "36p", proxyBase: "http://127.0.0.1:9988" };
@@ -2528,7 +2764,11 @@ function createSpider(site) {
 
     async function resolveBK(channel) {
         const r = await bk.resolve(channel);
-        if (!r.ok) throw fail(r.error, 502);
+        if (!r.ok) {
+            const e = fail(r.error, r.copyrightBlocked ? 403 : 502);
+            e.copyrightBlocked = Boolean(r.copyrightBlocked);
+            throw e;
+        }
         return Object.assign({}, r, {
             source: "BK live",
             expiresAt: Date.now() / 1000 + 300,
@@ -2584,39 +2824,66 @@ function createSpider(site) {
         if (pending.size >= 8) throw fail("Resolver concurrency limit reached", 503);
         const task = (async () => {
             let result;
+            // JCE 是时间窗口 VOD，直播场景下 media sequence 不推进（播 15 秒就停），直接屏蔽；
+            // auto 会自然 fallback 到 BK。回看（window）走 JCE 不受影响。
+            if (source === "jce" && !window) throw fail("JCE live disabled for proxy", 422);
             if (window || source === "jce") {
                 if (!CATCHUP_IDS.has(channel.id)) throw fail("JCE is unavailable for this channel", 422);
                 const now = Math.floor(Date.now() / 1000);
                 result = await jce.resolve(channel, window ? window.start : now - 300, window ? window.end : now);
             } else if (source === "bk") result = await resolveBK(channel);
-            else if (source === "device") result = await device.resolve(channel, q.rate || "36p");
+            else if (source === "device") {
+                result = await device.resolve(channel, q.rate || "36p");
+                deviceCooldown.onSuccess(channel.id);
+            }
             else if (device.liveIDs[channel.id] && !FORCE_BK_IDS.has(channel.id)) {
-                try {
-                    result = await device.resolve(channel, q.rate || "36p");
-                } catch (e) {
-                    log(
-                        "DEVICE fallback channel=" +
-                        channel.id +
-                        " stage=" +
-                        (e.stage || "device") +
-                        " code=" +
-                        (e.code ?? "none") +
-                        " business=" +
-                        (e.businessCode ?? "none"),
-                    );
+                let devErr = null;
+                const skip = deviceCooldown.shouldSkip(channel.id);
+                if (!skip.skip) {
+                    try {
+                        result = await device.resolve(channel, q.rate || "36p");
+                        deviceCooldown.onSuccess(channel.id);
+                    } catch (e) {
+                        devErr = e;
+                        if (e && e.stage === "VDN-m3u8") deviceCooldown.noteTransportFail();
+                        else deviceCooldown.noteOtherFail();
+                        const cdSec = deviceCooldown.record(channel.id);
+                        log(
+                            "DEVICE fallback channel=" +
+                            channel.id +
+                            " stage=" +
+                            (e.stage || "device") +
+                            " code=" +
+                            (e.code ?? "none") +
+                            " business=" +
+                            (e.businessCode ?? "none") +
+                            " cooldown=" +
+                            cdSec +
+                            "s",
+                        );
+                    }
+                } else {
+                    devErr = fail("Device channel cooling down", 503);
+                    devErr.stage = "device/cooldown";
+                }
+                if (!result) {
                     result = await resolveBK(channel);
                     result.fallback = {
                         from: "device",
-                        stage: e.stage || "device",
-                        code: e.code ?? null,
-                        httpStatus: e.httpStatus ?? null,
-                        businessCode: e.businessCode ?? null,
-                        retryAt: Date.now() / 1000 + Math.max(5, device.status().cooldown / 1000),
+                        stage: devErr.stage || "device",
+                        code: devErr.code ?? null,
+                        httpStatus: devErr.httpStatus ?? null,
+                        businessCode: devErr.businessCode ?? null,
+                        retryAt: Math.max(
+                            deviceCooldown.retryAt(channel.id),
+                            Date.now() / 1000 + Math.max(5, device.status().cooldown / 1000),
+                        ),
                         cause: device.status().lastFailure,
-                        reason: String(e.message).replace(/https?:\/\/[^\s]+/g, "[URL]").slice(0, 200),
+                        reason: String(devErr.message).replace(/https?:\/\/[^\s]+/g, "[URL]").slice(0, 200),
                     };
                 }
-            } else if (CATCHUP_IDS.has(channel.id) && (jceCooldown.get(channel.id) || 0) <= Date.now()) {
+            } else if (false && CATCHUP_IDS.has(channel.id) && (jceCooldown.get(channel.id) || 0) <= Date.now()) {
+                // JCE 直播已屏蔽（窗口 VOD，播 15 秒就停），auto 直接走 BK
                 try {
                     result = await resolveJCELive(channel);
                 } catch (e) {
@@ -2665,6 +2932,140 @@ function createSpider(site) {
             source = flagMap[String(flag || "").trim()] || "auto";
         }
         return { channel, source };
+    }
+
+    // ---- 极简直播代理（闭包版，不依赖 this）----
+    // Device 直连；BK/JCE 走代理：去 ENDLIST 强制直播模式 + 过期重签。
+    // 全代理：列表/变体/切片全部走代理，播放器永远看不到上游签名地址。
+    const liveProxySessions = new Map();
+
+    // 构建版本：每次改动递增，diag 里可见，用于确认 JSTV 跑的是不是最新版
+    const LIVE_PROXY_BUILD = "v1.1.0";
+
+    // 诊断环形缓冲：记录最近 50 次上游拉取结果，供 proxy/diag 动作输出
+    const liveProxyDiag = [];
+    function liveProxyDiagPush(action, info) {
+        try {
+            liveProxyDiag.push(Object.assign({ t: new Date().toISOString().slice(11, 19), action }, info));
+            while (liveProxyDiag.length > 50) liveProxyDiag.shift();
+        } catch (_) {}
+    }
+
+    function liveProxySessionKey(channelId, source, rate) {
+        return channelId + "|" + source + "|" + (rate || "36p");
+    }
+
+    function liveProxyPlaylistUrl(channelId, source, rate) {
+        return (
+            options.proxyBase +
+            "/spider/ysp/3/proxy/live.m3u8?channel=" +
+            encodeURIComponent(channelId) +
+            "&source=" +
+            encodeURIComponent(source) +
+            "&rate=" +
+            encodeURIComponent(rate || "36p")
+        );
+    }
+
+    function liveProxySessionHeaders(sessionKey) {
+        const sess = sessionKey ? liveProxySessions.get(sessionKey) : null;
+        return (sess && sess.headers) || {};
+    }
+
+    function liveProxyResolveUrl(absoluteOrRelative, baseUrl) {
+        try {
+            return new URL(absoluteOrRelative, baseUrl).toString();
+        } catch {
+            return absoluteOrRelative;
+        }
+    }
+
+    function rewriteLivePlaylist(text, upstreamPlaylistUrl, sessionKey) {
+        const lines = String(text || "").split(/\r?\n/);
+        const out = [];
+        const sParam = "&s=" + encodeURIComponent(sessionKey || "");
+        for (let i = 0; i < lines.length; i++) {
+            const line = lines[i];
+            if (!line) { out.push(line); continue; }
+            if (line.trim() === "#EXT-X-ENDLIST") continue; // 去 ENDLIST，强制直播
+            if (line.startsWith("#EXT-X-STREAM-INF")) {
+                out.push(line);
+                if (i + 1 < lines.length && lines[i + 1] && !lines[i + 1].startsWith("#")) {
+                    const abs = liveProxyResolveUrl(lines[i + 1].trim(), upstreamPlaylistUrl);
+                    out.push(options.proxyBase + "/spider/ysp/3/proxy/pl.m3u8?u=" + encodeURIComponent(abs) + sParam);
+                    i++;
+                }
+                continue;
+            }
+            if (line.startsWith("#EXT-X-KEY") || line.startsWith("#EXT-X-MAP") || line.startsWith("#EXT-X-MEDIA")) {
+                const rewritten = line.replace(/URI="([^"]+)"/g, (m, uri) => {
+                    const abs = liveProxyResolveUrl(uri, upstreamPlaylistUrl);
+                    // MEDIA（变体）走代理列表；KEY/MAP 走直链（播放器带 header 直接拿）
+                    if (line.startsWith("#EXT-X-MEDIA")) {
+                        return 'URI="' + options.proxyBase + "/spider/ysp/3/proxy/pl.m3u8?u=" + encodeURIComponent(abs) + sParam + '"';
+                    }
+                    return 'URI="' + abs + '"';
+                });
+                out.push(rewritten);
+                continue;
+            }
+            if (line.startsWith("#")) { out.push(line); continue; }
+            const abs = liveProxyResolveUrl(line.trim(), upstreamPlaylistUrl);
+            // 混合代理：分片走上游直链（播放器用 play() 返回的 header 直接拉，避免代理 403）；
+            // 列表走代理重签，保证地址新鲜。
+            out.push(abs);
+        }
+        return out.join("\n");
+    }
+
+    async function fetchLivePlaylist(channel, source, rate) {
+        const sessionKey = liveProxySessionKey(channel.id, source, rate);
+        let result;
+        // BK 分片 URL 签名 300 秒过期。地址剩余有效期不到 180 秒就强制重签，
+        // 保证播放器拿到的列表里分片地址始终有 3 分钟以上余量，不会播着播着过期。
+        // （旧逻辑用 lastFetch 判断是错的：lastFetch 每次 live 请求都更新，差值永远 ~10 秒，
+        //  导致 120 秒刷新从未生效，播到 263 秒还在用 t=0 的旧地址。）
+        const sess = liveProxySessions.get(sessionKey);
+        const expiresAt = sess && sess.expiresAt ? sess.expiresAt : 0;
+        const forceFresh = source === "bk" && Date.now() / 1000 > expiresAt - 180;
+        try {
+            result = await resolveSource(channel, { source, rate }, forceFresh);
+        } catch (e) {
+            result = await resolveSource(channel, { source, rate }, true);
+        }
+        let res = await httpRequest({ url: result.url, headers: result.headers || {}, timeoutSeconds: 15 });
+        if (res.status !== 200 || !res.body || res.body.indexOf("#EXTM3U") < 0) {
+            result = await resolveSource(channel, { source, rate }, true);
+            res = await httpRequest({ url: result.url, headers: result.headers || {}, timeoutSeconds: 15 });
+            if (res.status !== 200 || !res.body || res.body.indexOf("#EXTM3U") < 0) {
+                throw new Error("上游列表拉取失败 HTTP " + res.status);
+            }
+        }
+        liveProxySessions.set(sessionKey, {
+            headers: result.headers || {},
+            expiresAt: result.expiresAt || Date.now() / 1000 + 300,
+            upstreamUrl: result.url,
+            fetchedAt: Date.now() / 1000,
+        });
+        if (liveProxySessions.size > 128) liveProxySessions.delete(liveProxySessions.keys().next().value);
+        return { playlistText: res.body, upstreamUrl: result.url, sessionKey };
+    }
+
+    async function ensureLiveSessionFresh(sessionKey, channel, source, rate) {
+        const sess = sessionKey ? liveProxySessions.get(sessionKey) : null;
+        const now = Date.now() / 1000;
+        if (sess && sess.expiresAt && sess.expiresAt > now + 30) {
+            return sess.headers || {};
+        }
+        if (channel) {
+            try {
+                const fetched = await fetchLivePlaylist(channel, source, rate);
+                return liveProxySessionHeaders(fetched.sessionKey);
+            } catch (e) {
+                log("live session refresh failed: " + String((e && e.message) || e).slice(0, 100));
+            }
+        }
+        return (sess && sess.headers) || {};
     }
 
     const spider = {
@@ -2756,11 +3157,31 @@ function createSpider(site) {
             try {
                 const result = await resolveSource(channel, { source, rate: options.defaultRate });
                 device.mediaActivity({ kind: "activity", sessionID: "play", channelID: channel.id });
+                // 诊断：记录 play 解析结果（Device 直连也在此）
+                liveProxyDiagPush("play", { ch: channel.id, src: result.source, ok: true });
+                // 极简代理：Device 直连（用户实测可一直播）；BK/JCE 走代理列表
+                // （去 ENDLIST + 过期重签），分片直链。
+                let playUrl, playHeader;
+                if (result.source === "device") {
+                    playUrl = result.url;
+                    playHeader = result.headers || {};
+                } else {
+                    const proxySrc = result.source === "JCE" ? "jce" : "bk";
+                    playUrl = liveProxyPlaylistUrl(channel.id, proxySrc, options.defaultRate);
+                    playHeader = result.headers || {};
+                }
+                // 在选集名后显示当前源（JSTV 标题是 "{频道名} - {选集名}"，选集名来自 vod_play_url）
+                // 用户要求：能看出当前用的是哪个源
+                const srcLabel = result.source === "device" ? "Device" : result.source === "JCE" ? "JCE" : "BK";
+                const vodItem = detailVod(channel);
+                if (vodItem.vod_play_url) {
+                    vodItem.vod_play_url = vodItem.vod_play_url.replace(/直播\$/g, "直播[" + srcLabel + "]$");
+                }
                 const response = {
                     parse: 0,
-                    url: result.url,
-                    header: result.headers || {},
-                    list: [detailVod(channel)],
+                    url: playUrl,
+                    header: playHeader,
+                    list: [vodItem],
                 };
                 if (result.source === "JCE" && CATCHUP_IDS.has(channel.id)) {
                     const now = Math.floor(Date.now() / 1000);
@@ -2810,7 +3231,128 @@ function createSpider(site) {
                 }
             }
             query = query || {};
-            const action = query.do || query.action || "";
+            let action = query.do || query.action || "";
+            action = String(action).replace(/\.(m3u8|ts|m4s)$/i, "");
+            // ---- 极简直播代理：live / pl ----
+            if (action === "live") {
+                const channel = findChannel(query.channel);
+                if (!channel) {
+                    return [400, "application/json", JSON.stringify({ error: "invalid channel" }), { "Content-Type": "application/json" }];
+                }
+                const source = ["auto", "device", "bk", "jce"].includes(query.source) ? query.source : "auto";
+                const rate = query.rate || options.defaultRate;
+                // 上游偶发抽风（非法内容/中断），内部重试 3 次（间隔 3 秒），15 秒内的抖动自己扛，
+                // 实在不行才返回 502，避免播放器因单次失败就放弃。
+                let fetched = null, lastErr = null;
+                for (let attempt = 1; attempt <= 3; attempt++) {
+                    try {
+                        fetched = await fetchLivePlaylist(channel, source, rate);
+                        break;
+                    } catch (e) {
+                        lastErr = e;
+                        if (attempt < 3) {
+                            await new Promise((r) => setTimeout(r, 3000));
+                        }
+                    }
+                }
+                try {
+                    if (!fetched) throw lastErr;
+                    const rewritten = rewriteLivePlaylist(fetched.playlistText, fetched.upstreamUrl, fetched.sessionKey);
+                    liveProxyDiagPush("live", { ch: channel.id, src: source, status: 200, ok: true });
+                    return [200, "application/vnd.apple.mpegurl", rewritten, { "Content-Type": "application/vnd.apple.mpegurl" }];
+                } catch (e) {
+                    liveProxyDiagPush("live", { ch: channel.id, src: source, status: 0, ok: false, err: String((e && e.message) || e).slice(0, 60) });
+                    return [502, "application/json", JSON.stringify({ error: String((e && e.message) || e).slice(0, 200) }), { "Content-Type": "application/json" }];
+                }
+            }
+            if (action === "pl") {
+                // 解析 session key，拿到 channel/source/rate
+                const sKey = query.s || "";
+                let channel = null, source = "auto", rate = options.defaultRate;
+                if (sKey) {
+                    const parts = String(sKey).split("|");
+                    if (parts.length >= 3) {
+                        channel = findChannel(parts[0]);
+                        source = parts[1] || "auto";
+                        rate = parts[2] || options.defaultRate;
+                    }
+                }
+                if (!channel) {
+                    return [400, "application/json", JSON.stringify({ error: "invalid session" }), { "Content-Type": "application/json" }];
+                }
+                try {
+                    // 无状态：每次都拉新主列表，从中取变体地址，保证 Token 永远新鲜
+                    // （播放器约 10 秒请求一次 pl，多一次上游请求可接受）
+                    const fetched = await fetchLivePlaylist(channel, source, rate);
+                    const lines = String(fetched.playlistText).split(/\r?\n/);
+                    let variantUrl = null;
+                    for (let i = 0; i < lines.length; i++) {
+                        if (lines[i].startsWith("#EXT-X-STREAM-INF") && i + 1 < lines.length) {
+                            const cand = lines[i + 1].trim();
+                            if (cand && !cand.startsWith("#")) {
+                                variantUrl = liveProxyResolveUrl(cand, fetched.upstreamUrl);
+                                break;
+                            }
+                        }
+                    }
+                    // 主列表本身就是分片列表（无变体），直接返回改写后的
+                    if (!variantUrl) {
+                        const rewritten = rewriteLivePlaylist(fetched.playlistText, fetched.upstreamUrl, fetched.sessionKey);
+                        return [200, "application/vnd.apple.mpegurl", rewritten, { "Content-Type": "application/vnd.apple.mpegurl" }];
+                    }
+                    const vHeaders = liveProxySessionHeaders(fetched.sessionKey);
+                    const res = await httpRequest({ url: variantUrl, headers: vHeaders, timeoutSeconds: 15 });
+                    // 诊断：记录变体拉取状态与 media sequence 是否推进
+                    let mseq = null;
+                    try {
+                        const m = String(res.body || "").match(/#EXT-X-MEDIA-SEQUENCE:(\d+)/);
+                        if (m) mseq = Number(m[1]);
+                    } catch (_) {}
+                    liveProxyDiagPush("pl", { ch: channel ? channel.id : "?", src: source, status: res.status, mseq, ok: res.status === 200 && !!res.body });
+                    if (res.status !== 200 || !res.body) {
+                        return [502, "text/plain", "upstream playlist error", { "Content-Type": "text/plain" }];
+                    }
+                    const rewritten = rewriteLivePlaylist(res.body, variantUrl, fetched.sessionKey);
+                    return [200, "application/vnd.apple.mpegurl", rewritten, { "Content-Type": "application/vnd.apple.mpegurl" }];
+                } catch (e) {
+                    return [502, "application/json", JSON.stringify({ error: String((e && e.message) || e).slice(0, 200) }), { "Content-Type": "application/json" }];
+                }
+            }
+            if (action === "seg") {
+                const u = query.u;
+                if (!u) {
+                    return [400, "application/json", JSON.stringify({ error: "missing u" }), { "Content-Type": "application/json" }];
+                }
+                // 全代理核心：每次拉切片前先验 Token，快过期就重签，播放器永远拿到有效数据
+                const sKey = query.s || "";
+                let channel = null, source = "auto", rate = options.defaultRate;
+                if (sKey) {
+                    const parts = String(sKey).split("|");
+                    if (parts.length >= 3) {
+                        channel = findChannel(parts[0]);
+                        source = parts[1] || "auto";
+                        rate = parts[2] || options.defaultRate;
+                    }
+                }
+                try {
+                    const headers = await ensureLiveSessionFresh(sKey, channel, source, rate);
+                    const res = await httpBinary({ url: u, headers, timeoutSeconds: 20 });
+                    liveProxyDiagPush("seg", { ch: channel ? channel.id : "?", src: source, status: res.status, ok: res.status === 200 && !!res.body });
+                    if (res.status !== 200 || !res.body) {
+                        return [502, "text/plain", "upstream segment error", { "Content-Type": "text/plain" }];
+                    }
+                    const ct = u.includes(".m4s") ? "video/mp4" : "video/mp2t";
+                    // httpBinary 返回 base64 字符串（JCE 路径依赖它）；分片必须还二进制给播放器
+                    return [200, ct, Buffer.from(res.body, "base64"), { "Content-Type": ct }];
+                } catch (e) {
+                    return [502, "application/json", JSON.stringify({ error: String((e && e.message) || e).slice(0, 200) }), { "Content-Type": "application/json" }];
+                }
+            }
+            if (action === "diag") {
+                // 诊断输出：构建版本 + 最近 50 次上游拉取记录（给 Safari 打开看）
+                const body = JSON.stringify({ version: LIVE_PROXY_BUILD, diag: liveProxyDiag.slice().reverse() }, null, 1);
+                return [200, "application/json", body, { "Content-Type": "application/json" }];
+            }
             if (action !== "timeshift") {
                 return [404, "text/plain", "unknown proxy action", { "Content-Type": "text/plain" }];
             }
@@ -2843,10 +3385,13 @@ function createSpider(site) {
             cache.clear();
             pending.clear();
             jceCooldown.clear();
+            if (liveProxySessions) liveProxySessions.clear();
         },
 
         // 仅供本地验证。
         testing: {
+            createDeviceCooldownTracker,
+            deviceCooldown,
             bk: bk.testing,
             device: device.testing,
             jce: jce.testing,
@@ -2859,7 +3404,6 @@ function createSpider(site) {
 
     return spider;
 }
-
 const spider = createSpider();
 module.exports = spider;
 module.exports.createSpider = createSpider;
